@@ -6,4 +6,4 @@ peft==0.21.2
 bitsandbytes==0.50.2
 vllm-bnb-plugin==0.0.3
 # Trained parts on a base model, from Meep²'s serving package at a commit
-meepserve[choice] @ https://github.com/thinkube/meepsquared/archive/12ee922080c1cad7ccb540ff77b3cdedd896f920.tar.gz#subdirectory=serve
+meepserve[choice] @ https://github.com/thinkube/meepsquared/archive/0dbac6a9784bea7b9a583c4d92adaf86c9b5134e.tar.gz#subdirectory=serve
