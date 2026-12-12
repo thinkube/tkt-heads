@@ -17,13 +17,17 @@ comes, and dropped when its last part goes.
     POST /v1/chat/completions   {"model": ..., ...} a generator's chat completion
     GET  /health
 
-A part on an engine that switches its adapters per request (the taggers' transformers engine) is answered one
-request at a time; a part on meepserve's vllm engine takes requests at once, and the engine runs them in batches.
+Each base is held once on each GPU the pod is given (the gateway's load option gpus), with a copy of every
+part on it. A request is answered on a GPU that answers no other request: an engine that switches its adapters
+per request (the transformers engine of the taggers, the causal engine of choice heads) answers one request at a
+time, so requests run at once on as many GPUs as the pod has. A part on meepserve's vllm engine is held on the
+first GPU only and takes requests at once; the engine runs them in batches.
 """
 
 import contextlib
 import gc
 import os
+import queue
 import sys
 import threading
 import time
@@ -76,10 +80,52 @@ def model_dir(model_id: str) -> str:
     return f"/mlflow-models/artifacts/{experiment_id}/{run_id}/artifacts/model"
 
 
-lock = threading.Lock()
-parts = {}      # model id -> part
+if not torch.cuda.is_available():
+    sys.exit("No CUDA device is visible to this pod")
+# The GPUs the pod was given, each holding a copy of every base and part
+DEVICES = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+
+lock = threading.Lock()  # loads and unloads
+parts = {}      # model id -> its copies, one on each engine of its base
 bases = {}      # model id -> base id
-engines = {}    # base id -> engine
+engines = {}    # base id -> Engines
+
+
+class Engines:
+    """A base's engines, one on each GPU it is held on, and those that answer no request now."""
+
+    def __init__(self, made: list):
+        self.made = made
+        self.concurrent = getattr(made[0], "concurrent", False)
+        self.free = queue.Queue()
+        for i in range(len(made)):
+            self.free.put(i)
+
+    @contextlib.contextmanager
+    def one(self):
+        """The index of an engine free to answer, kept until the answer is given; an engine that batches its
+        callers' requests itself is shared."""
+        if self.concurrent:
+            yield 0
+            return
+        i = self.free.get()
+        try:
+            yield i
+        finally:
+            self.free.put(i)
+
+    @contextlib.contextmanager
+    def all(self):
+        """Every engine, once the requests they answer are done: a part is unloaded with no request on it."""
+        if self.concurrent:
+            yield
+            return
+        taken = [self.free.get() for _ in self.made]
+        try:
+            yield
+        finally:
+            for i in taken:
+                self.free.put(i)
 
 
 def load_part(model_id: str) -> dict:
@@ -92,22 +138,44 @@ def load_part(model_id: str) -> dict:
     began = time.time()
     created = base not in engines
     if created:
-        engines[base] = meepserve.engine_for(contract, model_dir(base), device="cuda")
+        # A vllm engine takes requests at once and is held on the first GPU; any other is held on each
+        devices = DEVICES[:1] if meepserve.engine_name(contract) == "vllm" else DEVICES
+        path, made = model_dir(base), []
+        try:
+            for device in devices:
+                made.append(meepserve.engine_for(contract, path, device=device))
+        except Exception:
+            for engine in made:
+                close_engine(engine)
+            raise
+        engines[base] = Engines(made)
     try:
-        parts[model_id] = meepserve.load(folder, engine=engines[base])
+        copies = []
+        try:
+            for engine in engines[base].made:
+                copies.append(meepserve.load(folder, engine=engine))
+        except Exception:
+            for copy in copies:
+                copy.close()
+            raise
+        parts[model_id] = copies
     except Exception:
         if created and not any(b == base for b in bases.values()):
             drop_engine(base)
         raise
     bases[model_id] = base
-    return {"model_id": model_id, "base": base, "base_loaded": created, "seconds": round(time.time() - began, 1)}
+    return {"model_id": model_id, "base": base, "base_loaded": created, "copies": len(parts[model_id]),
+            "seconds": round(time.time() - began, 1)}
+
+
+def close_engine(engine) -> None:
+    if hasattr(engine, "close"):
+        engine.close()
 
 
 def drop_engine(base: str) -> None:
-    engine = engines.pop(base)
-    if hasattr(engine, "close"):
-        engine.close()
-    del engine
+    for engine in engines.pop(base).made:
+        close_engine(engine)
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -115,16 +183,16 @@ def drop_engine(base: str) -> None:
 def unload_part(model_id: str) -> dict:
     if model_id not in parts:
         raise HTTPException(404, f"{model_id} is not loaded here; loaded: {sorted(parts)}")
-    parts.pop(model_id).close()
-    base = bases.pop(model_id)
+    base = bases[model_id]
+    with engines[base].all():
+        for copy in parts.pop(model_id):
+            copy.close()
+    bases.pop(model_id)
     dropped = base not in bases.values()
     if dropped:
         drop_engine(base)
     return {"model_id": model_id, "base": base, "base_dropped": dropped}
 
-
-if not torch.cuda.is_available():
-    sys.exit("No CUDA device is visible to this pod")
 
 app = FastAPI()
 
@@ -137,7 +205,8 @@ def health():
 @app.get("/v1/models")
 def models():
     return {"object": "list", "data": [
-        {"id": model_id, "object": "model", "owned_by": "thinkube", "task": "heads", "base": bases[model_id]}
+        {"id": model_id, "object": "model", "owned_by": "thinkube", "task": "heads", "base": bases[model_id],
+         "copies": len(parts[model_id])}
         for model_id in sorted(parts)]}
 
 
@@ -160,22 +229,22 @@ def admin_unload(body: dict):
         return unload_part(body.get("model_id", ""))
 
 
+@contextlib.contextmanager
 def serving(name: str):
-    """The part `name`, and the lock its request is answered under: none for an engine that batches its callers'
-    requests itself (meepserve's vllm engine), the server's for one that switches its adapters per request."""
+    """The copy of the part `name` on an engine free to answer, kept until the answer is given."""
     with lock:
-        part = parts.get(name)
-        if part is None:
+        copies = parts.get(name)
+        if copies is None:
             raise HTTPException(404, f"{name} is not loaded here; loaded: {sorted(parts)}")
-    concurrent = getattr(getattr(part, "engine", None), "concurrent", False)
-    return part, (contextlib.nullcontext() if concurrent else lock)
+        held = engines[bases[name]]
+    with held.one() as i:
+        yield copies[i]
 
 
 @app.post("/v1/heads")
 def heads(body: dict):
     from meepserve import PartError
-    part, held = serving(body.get("model", ""))
-    with held:
+    with serving(body.get("model", "")) as part:
         try:
             return part.answer(body)
         except PartError as e:
@@ -187,10 +256,9 @@ def chat(body: dict):
     """A generator part's chat completion (meepserve's generator kind), on the base its engine holds."""
     from meepserve import PartError
     name = body.get("model", "")
-    part, held = serving(name)
-    if not hasattr(part, "chat"):
-        raise HTTPException(400, f"{name} is not a generator: it answers POST /v1/heads")
-    with held:
+    with serving(name) as part:
+        if not hasattr(part, "chat"):
+            raise HTTPException(400, f"{name} is not a generator: it answers POST /v1/heads")
         try:
             return part.chat(body)
         except PartError as e:

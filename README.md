@@ -23,8 +23,14 @@ adapters, not three encoders.
 A part is a model of the catalogue's task `heads`: its folder has a
 `meepserve.json` naming its kind (such as `tagger`), its format and its base.
 The code that runs it is Meep²'s serving package, `meepserve`; see
-`design/serving-package.md` in the meepsquared repository. Requests are
-answered one at a time.
+`design/serving-package.md` in the meepsquared repository.
+
+The pod holds each base, with a copy of every part on it, on each GPU it is
+given: one by default, or the number a load asks for with the gateway's
+option `gpus` when that load starts the pod. A GPU answers one request at a
+time, so the pod answers as many requests at once as it has GPUs. A part on
+meepserve's vllm engine is held on the first GPU only, and that engine takes
+requests at once.
 
 ## How it reaches a user
 
