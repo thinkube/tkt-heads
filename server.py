@@ -15,7 +15,7 @@ comes, and dropped when its last part goes.
     POST /v1/heads              {"model": ..., ...} a part's answer; the rest
                                                    of the body is its kind's request
     POST /v1/chat/completions   {"model": ..., ...} a generator's chat completion
-    GET  /health
+    GET  /health                                   503 once an answer stopped on a CUDA error
 
 Each base is held once on each GPU the pod is given (the gateway's load option gpus), with a copy of every
 part on it. A request is answered on a GPU that answers no other request: an engine that switches its adapters
@@ -196,9 +196,39 @@ def unload_part(model_id: str) -> dict:
 
 app = FastAPI()
 
+# The CUDA error an answer stopped on, once one has. Such an error leaves the process's CUDA context unusable:
+# every later answer fails with it. /health then answers 503, so Kubernetes takes the pod out of service and
+# starts its container again, and the gateway loads its parts on it again. A GPU out of memory is not one: the
+# context stays usable, and the next request may fit.
+gpu_broken: str | None = None
+
+
+def cuda_broke(e: BaseException) -> bool:
+    if isinstance(e, torch.OutOfMemoryError):
+        return False
+    accelerator_error = getattr(torch, "AcceleratorError", None)
+    if accelerator_error is not None and isinstance(e, accelerator_error):
+        return True
+    return isinstance(e, RuntimeError) and "CUDA error" in str(e)
+
+
+@contextlib.contextmanager
+def answering():
+    """Notes a CUDA error an answer stops on, and lets it go on to the request."""
+    global gpu_broken
+    try:
+        yield
+    except Exception as e:
+        if cuda_broke(e) and gpu_broken is None:
+            gpu_broken = f"{type(e).__name__}: {e}"
+            print(f"The GPU stopped answering; /health answers 503 from now on: {gpu_broken}", flush=True)
+        raise
+
 
 @app.get("/health")
 def health():
+    if gpu_broken is not None:
+        raise HTTPException(503, f"An answer stopped on a CUDA error, which every later answer repeats: {gpu_broken}")
     return {"status": "ok"}
 
 
@@ -246,7 +276,8 @@ def heads(body: dict):
     from meepserve import PartError
     with serving(body.get("model", "")) as part:
         try:
-            return part.answer(body)
+            with answering():
+                return part.answer(body)
         except PartError as e:
             raise HTTPException(400, str(e))
 
@@ -260,7 +291,8 @@ def chat(body: dict):
         if not hasattr(part, "chat"):
             raise HTTPException(400, f"{name} is not a generator: it answers POST /v1/heads")
         try:
-            return part.chat(body)
+            with answering():
+                return part.chat(body)
         except PartError as e:
             raise HTTPException(400, str(e))
 
